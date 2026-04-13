@@ -1,0 +1,23 @@
+---
+- name: Check .env file exists
+  ansible.builtin.stat:
+    path: "{{ playbook_dir }}/.env"
+  register: env_file_stat
+
+- name: Fail if .env file is missing
+  ansible.builtin.fail:
+    msg: ".env file not found. Copy .env.example to .env and set your credentials."
+  when: not env_file_stat.stat.exists
+
+- name: Load secrets from .env file
+  ansible.builtin.set_fact:
+    elastic_password: "{{ parsed_env.ELASTIC_PASSWORD }}"
+    kibana_system_password: "{{ parsed_env.KIBANA_SYSTEM_PASSWORD }}"
+  vars:
+    env_lines: >-
+      {{ lookup('file', playbook_dir ~ '/.env').splitlines()
+         | reject('match', '^\s*#')
+         | reject('match', '^\s*$')
+         | list }}
+    parsed_env: "{{ dict(env_lines | map('split', '=', 1)) }}"
+  no_log: true

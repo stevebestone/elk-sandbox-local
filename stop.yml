@@ -1,0 +1,23 @@
+---
+- name: Stop ELK Stack
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Stop containers
+      containers.podman.podman_container:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - "{{ metricbeat_container_name }}"
+        - "{{ logstash_container_name }}"
+        - "{{ kibana_container_name }}"
+        - "{{ elasticsearch_container_name }}"
+      register: stop_result
+      failed_when:
+        - stop_result is failed
+        - "'no such container' not in (stop_result.msg | default('') | lower)"
+
+    - name: Display status
+      ansible.builtin.debug:
+        msg: "All ELK containers stopped."

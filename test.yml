@@ -1,0 +1,126 @@
+---
+- name: Verify ELK Stack
+  hosts: localhost
+  gather_facts: false
+
+  pre_tasks:
+    - name: Load secrets from .env
+      ansible.builtin.include_tasks: tasks/load_env.yml
+
+  tasks:
+    # ── Container health ───────────────────────────────────────
+    - name: Check all containers are running
+      ansible.builtin.command:
+        cmd: podman inspect --format '{{ '{{' }}.State.Status{{ '}}' }}' {{ item }}
+      loop:
+        - "{{ elasticsearch_container_name }}"
+        - "{{ kibana_container_name }}"
+        - "{{ logstash_container_name }}"
+        - "{{ metricbeat_container_name }}"
+      register: container_status
+      changed_when: false
+      failed_when: "'running' not in container_status.stdout"
+
+    # ── Elasticsearch ──────────────────────────────────────────
+    - name: Verify Elasticsearch cluster health
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/_cluster/health"
+        method: GET
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: es_health
+
+    - name: Assert cluster status is green or yellow
+      ansible.builtin.assert:
+        that:
+          - es_health.json.status in ['green', 'yellow']
+        fail_msg: "Elasticsearch cluster status is {{ es_health.json.status }}"
+        quiet: true
+
+    - name: Verify Elasticsearch authentication works
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}"
+        method: GET
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: es_info
+
+    # ── Kibana ─────────────────────────────────────────────────
+    - name: Verify Kibana returns HTTP 200
+      ansible.builtin.uri:
+        url: "http://localhost:{{ kibana_port }}/api/status"
+        method: GET
+        status_code: 200
+      register: kibana_check
+
+    # ── Logstash ───────────────────────────────────────────────
+    - name: Verify Logstash API responds
+      ansible.builtin.uri:
+        url: "http://localhost:{{ logstash_monitoring_port }}/"
+        method: GET
+        status_code: 200
+      register: logstash_check
+
+    # ── Metricbeat ───────────────────────────────────────────
+    - name: Verify Metricbeat indices exist
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/_cat/indices/metricbeat-*?h=index&format=json"
+        method: GET
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: mb_indices
+
+    - name: Assert Metricbeat is shipping data
+      ansible.builtin.assert:
+        that:
+          - mb_indices.json | length > 0
+        fail_msg: "No metricbeat-* indices found — Metricbeat is not shipping data"
+        quiet: true
+
+    # ── Ingest test ────────────────────────────────────────
+    - name: Send a test document to Elasticsearch
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/logstash-test/_doc"
+        method: POST
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          "@timestamp": "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime }}"
+          message: "ELK stack test document from Ansible"
+          level: info
+        status_code: [200, 201]
+      register: test_doc
+
+    - name: Verify test document was indexed
+      ansible.builtin.assert:
+        that:
+          - test_doc.json.result == 'created'
+        fail_msg: "Failed to index test document"
+        quiet: true
+
+    - name: Clean up test index
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/logstash-test"
+        method: DELETE
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+
+    # ── Summary ────────────────────────────────────────────────
+    - name: Report results
+      ansible.builtin.debug:
+        msg:
+          - "All checks passed."
+          - "Elasticsearch: {{ es_info.json.version.number }} (cluster: {{ es_health.json.status }})"
+          - "Kibana: http://localhost:{{ kibana_port }} (HTTP {{ kibana_check.status }})"
+          - "Logstash: http://localhost:{{ logstash_monitoring_port }} (HTTP {{ logstash_check.status }})"
+          - "Metricbeat: {{ mb_indices.json | length }} index(es) shipping data"

@@ -1,0 +1,49 @@
+---
+- name: Start ELK Stack
+  hosts: localhost
+  gather_facts: false
+
+  pre_tasks:
+    - name: Load secrets from .env
+      ansible.builtin.include_tasks: tasks/load_env.yml
+
+  tasks:
+    - name: Start containers
+      containers.podman.podman_container:
+        name: "{{ item }}"
+        state: started
+      loop:
+        - "{{ elasticsearch_container_name }}"
+        - "{{ kibana_container_name }}"
+        - "{{ logstash_container_name }}"
+        - "{{ metricbeat_container_name }}"
+
+    - name: Wait for Elasticsearch to be ready
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/_cluster/health"
+        method: GET
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: es_health
+      until: es_health.status == 200
+      retries: 30
+      delay: 5
+
+    - name: Wait for Kibana to be ready
+      ansible.builtin.uri:
+        url: "http://localhost:{{ kibana_port }}/api/status"
+        method: GET
+        status_code: 200
+      register: kibana_status
+      until: kibana_status.status == 200
+      retries: 60
+      delay: 5
+
+    - name: Display status
+      ansible.builtin.debug:
+        msg:
+          - "ELK Stack is running."
+          - "Kibana:        http://localhost:{{ kibana_port }}"
+          - "Elasticsearch: http://localhost:{{ elasticsearch_port }}"

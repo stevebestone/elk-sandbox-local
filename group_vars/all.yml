@@ -1,0 +1,37 @@
+---
+# Elasticsearch 8.x
+elasticsearch_version: "8.17.0"
+elasticsearch_cluster_name: elk-sandbox
+
+# Podman
+podman_network_name: elk-net
+elasticsearch_volume_name: elk-elasticsearch-data
+
+# Container names
+elasticsearch_container_name: elk-elasticsearch
+logstash_container_name: elk-logstash
+kibana_container_name: elk-kibana
+metricbeat_container_name: elk-metricbeat
+
+# Host ports
+elasticsearch_port: "9200"
+kibana_port: "5601"
+logstash_beats_port: "5044"
+logstash_tcp_port: "5000"
+logstash_monitoring_port: "9600"
+
+# Elasticsearch API
+elasticsearch_api_url: "http://localhost:{{ elasticsearch_port }}"
+
+# Timezone
+elk_timezone: Europe/Berlin
+
+# JVM heap sizes (adjust for your machine)
+elasticsearch_heap_size: "512m"
+logstash_heap_size: "256m"
+
+# Container images
+elasticsearch_image: "docker.elastic.co/elasticsearch/elasticsearch:{{ elasticsearch_version }}"
+logstash_image: "docker.elastic.co/logstash/logstash:{{ elasticsearch_version }}"
+kibana_image: "docker.elastic.co/kibana/kibana:{{ elasticsearch_version }}"
+metricbeat_image: "docker.elastic.co/beats/metricbeat:{{ elasticsearch_version }}"

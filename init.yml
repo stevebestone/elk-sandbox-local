@@ -1,0 +1,226 @@
+---
+- name: Deploy ELK Stack with Podman
+  hosts: localhost
+  gather_facts: false
+
+  pre_tasks:
+    - name: Load secrets from .env
+      ansible.builtin.include_tasks: tasks/load_env.yml
+
+    - name: Verify Podman is available
+      ansible.builtin.command:
+        cmd: podman info
+      register: podman_check
+      changed_when: false
+
+  tasks:
+    # ── Network & volumes ──────────────────────────────────────
+    - name: Create Podman network
+      containers.podman.podman_network:
+        name: "{{ podman_network_name }}"
+        state: present
+
+    - name: Create Elasticsearch data volume
+      containers.podman.podman_volume:
+        name: "{{ elasticsearch_volume_name }}"
+        state: present
+
+    # ── Elasticsearch ──────────────────────────────────────────
+    - name: Start Elasticsearch container
+      containers.podman.podman_container:
+        name: "{{ elasticsearch_container_name }}"
+        image: "{{ elasticsearch_image }}"
+        state: started
+        recreate: "{{ es_recreate | default(false) }}"
+        network:
+          - "{{ podman_network_name }}"
+        env:
+          discovery.type: single-node
+          cluster.name: "{{ elasticsearch_cluster_name }}"
+          ELASTIC_PASSWORD: "{{ elastic_password }}"
+          xpack.security.enabled: "true"
+          xpack.security.http.ssl.enabled: "false"
+          xpack.security.transport.ssl.enabled: "false"
+          ES_JAVA_OPTS: "-Xms{{ elasticsearch_heap_size }} -Xmx{{ elasticsearch_heap_size }}"
+        volume:
+          - "{{ elasticsearch_volume_name }}:/usr/share/elasticsearch/data"
+        ports:
+          - "{{ elasticsearch_port }}:9200"
+        restart_policy: always
+
+    - name: Wait for Elasticsearch to be ready
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/_cluster/health"
+        method: GET
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: es_health
+      until: es_health.status == 200
+      retries: 30
+      delay: 5
+
+    # ── Set internal user passwords ────────────────────────────
+    - name: Set kibana_system user password
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/_security/user/kibana_system/_password"
+        method: POST
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          password: "{{ kibana_system_password }}"
+        status_code: 200
+      no_log: true
+
+    # ── Kibana ─────────────────────────────────────────────────
+    - name: Start Kibana container
+      containers.podman.podman_container:
+        name: "{{ kibana_container_name }}"
+        image: "{{ kibana_image }}"
+        state: started
+        network:
+          - "{{ podman_network_name }}"
+        env:
+          ELASTICSEARCH_HOSTS: "http://{{ elasticsearch_container_name }}:9200"
+          ELASTICSEARCH_USERNAME: kibana_system
+          ELASTICSEARCH_PASSWORD: "{{ kibana_system_password }}"
+        ports:
+          - "{{ kibana_port }}:5601"
+        restart_policy: always
+
+    - name: Wait for Kibana to be ready
+      ansible.builtin.uri:
+        url: "http://localhost:{{ kibana_port }}/api/status"
+        method: GET
+        status_code: 200
+      register: kibana_status
+      until: kibana_status.status == 200
+      retries: 60
+      delay: 5
+
+    # ── Logstash ───────────────────────────────────────────────
+    - name: Start Logstash container
+      containers.podman.podman_container:
+        name: "{{ logstash_container_name }}"
+        image: "{{ logstash_image }}"
+        state: started
+        network:
+          - "{{ podman_network_name }}"
+        env:
+          ELASTIC_PASSWORD: "{{ elastic_password }}"
+          xpack.monitoring.enabled: "false"
+          LS_JAVA_OPTS: "-Xms{{ logstash_heap_size }} -Xmx{{ logstash_heap_size }}"
+        volume:
+          - "{{ playbook_dir }}/configs/logstash/pipeline.conf:/usr/share/logstash/pipeline/logstash.conf:ro,Z"
+        ports:
+          - "{{ logstash_beats_port }}:5044"
+          - "{{ logstash_tcp_port }}:5000"
+          - "{{ logstash_monitoring_port }}:9600"
+        restart_policy: always
+
+    - name: Wait for Logstash API to be ready
+      ansible.builtin.uri:
+        url: "http://localhost:{{ logstash_monitoring_port }}/"
+        method: GET
+        status_code: 200
+      register: logstash_status
+      until: logstash_status.status == 200
+      retries: 60
+      delay: 5
+
+    # ── Metricbeat ──────────────────────────────────────────────
+    - name: Start Metricbeat container
+      containers.podman.podman_container:
+        name: "{{ metricbeat_container_name }}"
+        image: "{{ metricbeat_image }}"
+        state: started
+        network:
+          - "{{ podman_network_name }}"
+        user: root
+        env:
+          ELASTIC_PASSWORD: "{{ elastic_password }}"
+        volume:
+          - "{{ playbook_dir }}/configs/metricbeat/metricbeat.yml:/usr/share/metricbeat/metricbeat.yml:ro,Z"
+          - /proc:/hostfs/proc:ro
+          - /sys:/hostfs/sys:ro
+          - /:/hostfs:ro
+        command:
+          - metricbeat
+          - -e
+          - --strict.perms=false
+          - --system.hostfs=/hostfs
+        restart_policy: always
+
+    - name: Wait for Metricbeat to start shipping data
+      ansible.builtin.uri:
+        url: "{{ elasticsearch_api_url }}/_cat/indices/metricbeat-*?h=index&format=json"
+        method: GET
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: mb_indices
+      until: mb_indices.json | length > 0
+      retries: 30
+      delay: 5
+
+    - name: Import Metricbeat dashboards into Kibana
+      ansible.builtin.command:
+        cmd: >-
+          podman exec {{ metricbeat_container_name }}
+          metricbeat setup --dashboards --strict.perms=false
+          -E setup.kibana.host=http://{{ kibana_container_name }}:5601
+          -E setup.kibana.username=elastic
+          -E setup.kibana.password={{ elastic_password }}
+          -E output.elasticsearch.hosts=["http://{{ elasticsearch_container_name }}:9200"]
+          -E output.elasticsearch.username=elastic
+          -E output.elasticsearch.password={{ elastic_password }}
+      register: mb_dashboards
+      changed_when: "'Loaded dashboards' in mb_dashboards.stdout"
+
+    # ── Post-deployment: Create default data view ──────────────
+    - name: Check if logstash data view exists
+      ansible.builtin.uri:
+        url: "http://localhost:{{ kibana_port }}/api/data_views"
+        method: GET
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        headers:
+          kbn-xsrf: "true"
+        status_code: 200
+      register: data_views_result
+
+    - name: Create logstash-* data view
+      ansible.builtin.uri:
+        url: "http://localhost:{{ kibana_port }}/api/data_views/data_view"
+        method: POST
+        user: elastic
+        password: "{{ elastic_password }}"
+        force_basic_auth: true
+        headers:
+          kbn-xsrf: "true"
+        body_format: json
+        body:
+          data_view:
+            title: "logstash-*"
+            timeFieldName: "@timestamp"
+        status_code: 200
+      when: >-
+        data_views_result.json.data_view is defined and
+        data_views_result.json.data_view | selectattr('title', 'equalto', 'logstash-*') | list | length == 0
+        or data_views_result.json.data_view is not defined
+
+    # ── Summary ────────────────────────────────────────────────
+    - name: Display access information
+      ansible.builtin.debug:
+        msg:
+          - "ELK Stack is running."
+          - "Kibana:          http://localhost:{{ kibana_port }}"
+          - "Elasticsearch:   http://localhost:{{ elasticsearch_port }}"
+          - "Logstash Beats:  localhost:{{ logstash_beats_port }}"
+          - "Logstash TCP:    localhost:{{ logstash_tcp_port }}"
+          - "Credentials:     elastic / <ELASTIC_PASSWORD from .env>"
